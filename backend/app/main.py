@@ -7,6 +7,10 @@ from app.api.chat import router as chat_router
 from app.api.indexing import router as indexing_router
 from app.api.semantic import router as semantic_router
 
+from app.database.database import initialize_database
+
+from app.api.projects import router as projects_router
+
 
 # Create the LISCA API application.
 app = FastAPI(
@@ -43,6 +47,8 @@ app.include_router(indexing_router)
 # Register semantic knowledge search.
 app.include_router(semantic_router)
 
+#Register project management endpoints.
+app.include_router(projects_router)
 # Root endpoint.
 @app.get("/")
 async def root():
@@ -63,3 +69,7 @@ async def health_check():
         "service": "Backend API",
         "message": "The LISCA backend is operational.",
     }
+
+@app.on_event("startup")
+def startup_event():
+    initialize_database()

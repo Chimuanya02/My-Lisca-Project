@@ -20,24 +20,10 @@ interface Project {
   description: string;
   category: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
-// Validate project data retrieved from localStorage
-function isProject(value: unknown): value is Project {
-  if (typeof value !== "object" || value === null) {
-    return false;
-  }
-
-  const item = value as Record<string, unknown>;
-
-  return (
-    typeof item.id === "string" &&
-    typeof item.name === "string" &&
-    typeof item.description === "string" &&
-    typeof item.category === "string" &&
-    typeof item.createdAt === "string"
-  );
-}
+const API_URL = "http://127.0.0.1:8000/api/projects";
 
 // Main Project Workspace
 export default function ProjectWorkspace() {
@@ -45,38 +31,74 @@ export default function ProjectWorkspace() {
 
   const [project, setProject] = useState<Project | null>(null);
   const [loading, setLoading] = useState(true);
+  const [errorMessage, setErrorMessage] = useState("");
 
-  // Retrieve the selected project
+  // Retrieve the selected project from the backend database.
   useEffect(() => {
-    try {
-      const savedProjects = localStorage.getItem("lisca-projects");
-
-      if (!savedProjects) {
-        setProject(null);
-        return;
-      }
-
-      const parsed: unknown = JSON.parse(savedProjects);
-
-      if (!Array.isArray(parsed)) {
-        setProject(null);
-        return;
-      }
-
-      const foundProject = parsed.find(
-        (item): item is Project =>
-          isProject(item) && item.id === projectId
-      );
-
-      setProject(foundProject ?? null);
-
-    } catch (error) {
-      console.error("Unable to load project:", error);
+    if (!projectId) {
       setProject(null);
-
-    } finally {
+      setErrorMessage("No project ID was provided.");
       setLoading(false);
+      return;
     }
+
+    const id = projectId;
+    const controller = new AbortController();
+
+    async function loadProject() {
+      try {
+        setLoading(true);
+        setErrorMessage("");
+        setProject(null);
+
+        const response = await fetch(
+          `${API_URL}/${encodeURIComponent(id)}`,
+          { signal: controller.signal }
+        );
+
+        if (response.status === 404) {
+          setProject(null);
+          setErrorMessage("This project could not be found in the database.");
+          return;
+        }
+
+        if (!response.ok) {
+          throw new Error(
+            `Unable to load project. Server returned ${response.status}.`
+          );
+        }
+
+        const projectData: Project = await response.json();
+
+        setProject(projectData);
+
+      } catch (error) {
+        if (error instanceof Error && error.name === "AbortError") {
+          return;
+        }
+
+        console.error("Unable to load project:", error);
+
+        setProject(null);
+
+        setErrorMessage(
+          error instanceof Error
+            ? error.message
+            : "An unexpected error occurred while loading the project."
+        );
+
+      } finally {
+        if (!controller.signal.aborted) {
+          setLoading(false);
+        }
+      }
+    }
+
+    loadProject();
+
+    return () => {
+      controller.abort();
+    };
   }, [projectId]);
 
   // Loading state
@@ -88,7 +110,7 @@ export default function ProjectWorkspace() {
     );
   }
 
-  // Project not found state
+  // Project not found or loading error
   if (!project) {
     return (
       <div className="placeholder-page">
@@ -97,11 +119,15 @@ export default function ProjectWorkspace() {
           <FolderKanban size={28} />
         </div>
 
-        <h2>Project not found</h2>
+        <h2>
+          {errorMessage.includes("not be found")
+            ? "Project not found"
+            : "Unable to open project"}
+        </h2>
 
         <p>
-          This project may have been deleted or is no
-          longer available in this browser.
+          {errorMessage ||
+            "This project is no longer available."}
         </p>
 
         <Link to="/projects" className="primary-button">

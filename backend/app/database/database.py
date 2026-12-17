@@ -26,7 +26,11 @@ def get_connection():
 
 
 def initialize_database() -> None:
-    """Create the document storage table if it does not exist."""
+    """
+    Create LISCA database tables if they do not exist.
+
+    Existing documents and indexed data are preserved.
+    """
 
     DATABASE_PATH.parent.mkdir(
         parents=True,
@@ -35,6 +39,28 @@ def initialize_database() -> None:
 
     with get_connection() as connection:
 
+        # Store project information.
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS projects (
+
+                id TEXT PRIMARY KEY,
+
+                name TEXT NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT 'Personal',
+
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS
+            idx_projects_created_at
+            ON projects(created_at)
+        """)
+
+        # Preserve existing extracted document storage.
         connection.execute("""
             CREATE TABLE IF NOT EXISTS project_documents (
 
@@ -78,9 +104,6 @@ def save_extracted_document(
 ) -> None:
     """
     Save extracted document content in SQLite.
-
-    The project ID and file ID identify the document
-    within its respective project.
     """
 
     initialize_database()
@@ -142,3 +165,127 @@ def save_extracted_document(
             document["text"],
             sections_json,
         ))
+
+
+def create_project(
+    project_id: str,
+    name: str,
+    description: str = "",
+    category: str = "Personal",
+) -> dict[str, Any]:
+    """Create and return a project."""
+
+    from datetime import datetime, timezone
+
+    initialize_database()
+
+    now = datetime.now(timezone.utc).isoformat()
+
+    with get_connection() as connection:
+
+        connection.execute("""
+            INSERT INTO projects (
+                id,
+                name,
+                description,
+                category,
+                created_at,
+                updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+        """, (
+            project_id,
+            name,
+            description,
+            category,
+            now,
+            now,
+        ))
+
+        project = connection.execute("""
+            SELECT *
+            FROM projects
+            WHERE id = ?
+        """, (project_id,)).fetchone()
+
+    return dict(project)
+
+
+def get_project(
+    project_id: str,
+) -> dict[str, Any] | None:
+    """Retrieve one project using its ID."""
+
+    initialize_database()
+
+    with get_connection() as connection:
+
+        project = connection.execute("""
+            SELECT *
+            FROM projects
+            WHERE id = ?
+        """, (project_id,)).fetchone()
+
+    return dict(project) if project else None
+
+
+def get_all_projects() -> list[dict[str, Any]]:
+    """Retrieve all saved projects."""
+
+    initialize_database()
+
+    with get_connection() as connection:
+
+        projects = connection.execute("""
+            SELECT *
+            FROM projects
+            ORDER BY created_at DESC
+        """).fetchall()
+
+    return [dict(project) for project in projects]
+
+
+def update_project(
+    project_id: str,
+    name: str,
+    description: str,
+    category: str,
+) -> dict[str, Any] | None:
+    """Update an existing project's information."""
+
+    from datetime import datetime, timezone
+
+    initialize_database()
+
+    updated_at = datetime.now(timezone.utc).isoformat()
+
+    with get_connection() as connection:
+
+        result = connection.execute("""
+            UPDATE projects
+
+            SET
+                name = ?,
+                description = ?,
+                category = ?,
+                updated_at = ?
+
+            WHERE id = ?
+        """, (
+            name,
+            description,
+            category,
+            updated_at,
+            project_id,
+        ))
+
+        if result.rowcount == 0:
+            return None
+
+        project = connection.execute("""
+            SELECT *
+            FROM projects
+            WHERE id = ?
+        """, (project_id,)).fetchone()
+
+    return dict(project)

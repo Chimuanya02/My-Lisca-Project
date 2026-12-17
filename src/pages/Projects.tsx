@@ -20,11 +20,15 @@ interface Project {
   description: string;
   category: string;
   createdAt: string;
+  updatedAt?: string;
 }
 
+const API_URL = "http://127.0.0.1:8000/api/projects";
 const STORAGE_KEY = "lisca-projects";
 
-function loadProjects(): Project[] {
+// Read old browser projects for migration.
+// This does not delete or modify the original data.
+function loadLegacyProjects(): Project[] {
   try {
     const savedProjects = localStorage.getItem(STORAGE_KEY);
 
@@ -51,10 +55,73 @@ function loadProjects(): Project[] {
   }
 }
 
-export default function Projects() {
-  const [projects, setProjects] = useState<Project[]>(
-    loadProjects
+// Read an API error message.
+async function getErrorMessage(response: Response) {
+  try {
+    const data = await response.json();
+    return data.detail || "Something went wrong.";
+  } catch {
+    return "Something went wrong.";
+  }
+}
+
+// Retrieve projects from the backend.
+async function fetchProjects(): Promise<Project[]> {
+  const response = await fetch(API_URL);
+
+  if (!response.ok) {
+    throw new Error(await getErrorMessage(response));
+  }
+
+  return response.json();
+}
+
+// Migrate old browser projects into SQLite.
+async function migrateLegacyProjects(
+  serverProjects: Project[]
+): Promise<Project[]> {
+  const legacyProjects = loadLegacyProjects();
+
+  const existingIds = new Set(
+    serverProjects.map((project) => project.id)
   );
+
+  for (const project of legacyProjects) {
+    if (existingIds.has(project.id)) {
+      continue;
+    }
+
+    const response = await fetch(API_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        id: project.id,
+        name: project.name,
+        description: project.description,
+        category: project.category,
+      }),
+    });
+
+    // A duplicate means another request already migrated it.
+    if (!response.ok && response.status !== 409) {
+      throw new Error(
+        `Could not migrate "${project.name}": ${
+          await getErrorMessage(response)
+        }`
+      );
+    }
+
+    existingIds.add(project.id);
+  }
+
+  // Return the latest database records after migration.
+  return fetchProjects();
+}
+
+export default function Projects() {
+  const [projects, setProjects] = useState<Project[]>([]);
 
   const [searchTerm, setSearchTerm] = useState("");
   const [showForm, setShowForm] = useState(false);
@@ -63,13 +130,59 @@ export default function Projects() {
   const [description, setDescription] = useState("");
   const [category, setCategory] = useState("Personal");
 
-  // Save projects whenever the collection changes.
+  const [isLoading, setIsLoading] = useState(true);
+  const [isCreating, setIsCreating] = useState(false);
+  const [errorMessage, setErrorMessage] = useState("");
+  const [successMessage, setSuccessMessage] = useState("");
+
+  // Load projects and migrate old browser data.
   useEffect(() => {
-    localStorage.setItem(
-      STORAGE_KEY,
-      JSON.stringify(projects)
-    );
-  }, [projects]);
+    let cancelled = false;
+
+    async function initialiseProjects() {
+      try {
+        setIsLoading(true);
+        setErrorMessage("");
+
+        const serverProjects = await fetchProjects();
+
+        if (cancelled) return;
+
+        setProjects(serverProjects);
+
+        const migratedProjects =
+          await migrateLegacyProjects(serverProjects);
+
+        if (cancelled) return;
+
+        setProjects(migratedProjects);
+
+        if (loadLegacyProjects().length > 0) {
+          setSuccessMessage(
+            "Your previous browser projects have been synchronised with LISCA."
+          );
+        }
+      } catch (error) {
+        if (cancelled) return;
+
+        setErrorMessage(
+          error instanceof Error
+            ? error.message
+            : "Unable to load projects."
+        );
+      } finally {
+        if (!cancelled) {
+          setIsLoading(false);
+        }
+      }
+    }
+
+    initialiseProjects();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Search projects by name, description or category.
   const filteredProjects = useMemo(() => {
@@ -84,34 +197,64 @@ export default function Projects() {
     });
   }, [projects, searchTerm]);
 
-  function handleCreateProject(
+  // Create a project in the backend database.
+  async function handleCreateProject(
     event: FormEvent<HTMLFormElement>
   ) {
     event.preventDefault();
 
     const trimmedName = projectName.trim();
 
-    if (!trimmedName) {
+    if (!trimmedName || isCreating) {
       return;
     }
 
-    const newProject: Project = {
-      id: crypto.randomUUID(),
-      name: trimmedName,
-      description: description.trim(),
-      category,
-      createdAt: new Date().toISOString(),
-    };
+    try {
+      setIsCreating(true);
+      setErrorMessage("");
+      setSuccessMessage("");
 
-    setProjects((currentProjects) => [
-      newProject,
-      ...currentProjects,
-    ]);
+      const newProject = {
+        id: crypto.randomUUID(),
+        name: trimmedName,
+        description: description.trim(),
+        category,
+      };
 
-    setProjectName("");
-    setDescription("");
-    setCategory("Personal");
-    setShowForm(false);
+      const response = await fetch(API_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(newProject),
+      });
+
+      if (!response.ok) {
+        throw new Error(await getErrorMessage(response));
+      }
+
+      const savedProject: Project = await response.json();
+
+      setProjects((currentProjects) => [
+        savedProject,
+        ...currentProjects,
+      ]);
+
+      setProjectName("");
+      setDescription("");
+      setCategory("Personal");
+      setShowForm(false);
+
+      setSuccessMessage("Project created successfully.");
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error
+          ? error.message
+          : "Unable to create project."
+      );
+    } finally {
+      setIsCreating(false);
+    }
   }
 
   return (
@@ -136,13 +279,30 @@ export default function Projects() {
         <button
           type="button"
           className="primary-button"
-          onClick={() => setShowForm(true)}
+          onClick={() => {
+            setErrorMessage("");
+            setSuccessMessage("");
+            setShowForm(true);
+          }}
         >
           <Plus size={17} />
           New project
         </button>
 
       </section>
+
+      {/* Notifications */}
+      {errorMessage && (
+        <div role="alert" className="project-error-message">
+          {errorMessage}
+        </div>
+      )}
+
+      {successMessage && (
+        <div role="status" className="project-success-message">
+          {successMessage}
+        </div>
+      )}
 
       {/* Project statistics */}
       <section className="project-summary">
@@ -159,7 +319,7 @@ export default function Projects() {
         <div className="project-summary-divider" />
 
         <div className="project-summary-note">
-          Your projects are saved in this browser.
+          Your projects are synchronised with the LISCA database.
         </div>
 
       </section>
@@ -263,10 +423,10 @@ export default function Projects() {
               <button
                 type="submit"
                 className="primary-button"
-                disabled={!projectName.trim()}
+                disabled={!projectName.trim() || isCreating}
               >
                 <Plus size={16} />
-                Create project
+                {isCreating ? "Creating..." : "Create project"}
               </button>
 
             </div>
@@ -305,100 +465,121 @@ export default function Projects() {
 
         </div>
 
-        {/* Project cards */}
-        {filteredProjects.length > 0 ? (
-
-          <div className="projects-grid">
-
-            {filteredProjects.map((project) => (
-
-              <article
-                className="project-card"
-                key={project.id}
-              >
-
-                <div className="project-card-top">
-
-                  <div className="project-card-icon">
-                    <FolderKanban size={21} />
-                  </div>
-
-                  <span className="project-category">
-                    {project.category}
-                  </span>
-
-                </div>
-
-                <h3>{project.name}</h3>
-
-                <p className="project-card-description">
-                  {project.description ||
-                    "No description has been added."}
-                </p>
-
-                <div className="project-card-footer">
-
-                  <span>
-                    <CalendarDays size={14} />
-                    {new Date(
-                      project.createdAt
-                    ).toLocaleDateString()}
-                  </span>
-
-                  <span>
-                    <FileText size={14} />
-                    No files yet
-                  </span>
-
-                </div>
-
-                <Link
-                    to={`/projects/${project.id}`}
-                    className="project-card-status"
-                >
-                    <Sparkles size={14} />
-                    Open project workspace
-                    <ArrowUpRight size={15} />
-                </Link>
-
-              </article>
-
-            ))}
-
-          </div>
-
-        ) : (
+        {/* Loading state */}
+        {isLoading ? (
 
           <div className="projects-empty-state">
-
             <div className="projects-empty-icon">
               <FolderKanban size={30} />
             </div>
 
-            <h3>
-              {searchTerm
-                ? "No matching projects"
-                : "Your workspace is ready"}
-            </h3>
+            <h3>Loading your projects...</h3>
 
             <p>
-              {searchTerm
-                ? "Try another search term."
-                : "Create your first project to organise files, research and ideas in one place."}
+              Connecting to your LISCA database.
             </p>
-
-            {!searchTerm && (
-              <button
-                type="button"
-                className="primary-button"
-                onClick={() => setShowForm(true)}
-              >
-                <Plus size={17} />
-                Create your first project
-              </button>
-            )}
-
           </div>
+
+        ) : (
+
+          <>
+            {/* Project cards */}
+            {filteredProjects.length > 0 ? (
+
+              <div className="projects-grid">
+
+                {filteredProjects.map((project) => (
+
+                  <article
+                    className="project-card"
+                    key={project.id}
+                  >
+
+                    <div className="project-card-top">
+
+                      <div className="project-card-icon">
+                        <FolderKanban size={21} />
+                      </div>
+
+                      <span className="project-category">
+                        {project.category}
+                      </span>
+
+                    </div>
+
+                    <h3>{project.name}</h3>
+
+                    <p className="project-card-description">
+                      {project.description ||
+                        "No description has been added."}
+                    </p>
+
+                    <div className="project-card-footer">
+
+                      <span>
+                        <CalendarDays size={14} />
+                        {new Date(
+                          project.createdAt
+                        ).toLocaleDateString()}
+                      </span>
+
+                      <span>
+                        <FileText size={14} />
+                        No files yet
+                      </span>
+
+                    </div>
+
+                    <Link
+                      to={`/projects/${project.id}`}
+                      className="project-card-status"
+                    >
+                      <Sparkles size={14} />
+                      Open project workspace
+                      <ArrowUpRight size={15} />
+                    </Link>
+
+                  </article>
+
+                ))}
+
+              </div>
+
+            ) : (
+
+              <div className="projects-empty-state">
+
+                <div className="projects-empty-icon">
+                  <FolderKanban size={30} />
+                </div>
+
+                <h3>
+                  {searchTerm
+                    ? "No matching projects"
+                    : "Your workspace is ready"}
+                </h3>
+
+                <p>
+                  {searchTerm
+                    ? "Try another search term."
+                    : "Create your first project to organise files, research and ideas in one place."}
+                </p>
+
+                {!searchTerm && (
+                  <button
+                    type="button"
+                    className="primary-button"
+                    onClick={() => setShowForm(true)}
+                  >
+                    <Plus size={17} />
+                    Create your first project
+                  </button>
+                )}
+
+              </div>
+
+            )}
+          </>
 
         )}
 

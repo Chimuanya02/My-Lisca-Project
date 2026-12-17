@@ -62,6 +62,7 @@ interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   sources: ChatSource[];
+  includeSources?: boolean;
   createdAt: string;
 }
 
@@ -294,6 +295,8 @@ export default function ProjectChat() {
         sources: Array.isArray(result.sources)
           ? result.sources
           : [],
+
+        includeSources: result.include_sources === true,
 
         createdAt: new Date().toISOString(),
       };
@@ -609,7 +612,7 @@ export default function ProjectChat() {
 
                 <div className="chat-message-avatar">
 
-                  {message.role === "assistant" ? (
+                  {message.role === "assistant" && message.includeSources ? (
                     <Sparkles size={18} />
                   ) : (
                     <User size={18} />
@@ -639,12 +642,93 @@ export default function ProjectChat() {
 
 
                   <div className="chat-message-text">
-                    {message.content}
+                    {message.role === "assistant" ? (
+                      <>
+                        {message.content
+                          .split(/(\[Source\s+\d+\])/gi)
+                          .map((part, partIndex) => {
+                            const citationMatch = part.match(
+                              /^\[Source\s+(\d+)\]$/i
+                            );
+
+                            if (!citationMatch) {
+                              return (
+                                <span key={`text-${partIndex}`}>
+                                  {part}
+                                </span>
+                              );
+                            }
+
+                            const citationNumber = Number(citationMatch[1]);
+
+                            const matchingSource = message.sources.find(
+                              (source, sourceIndex) =>
+                                (source.source_number ?? sourceIndex + 1) ===
+                                citationNumber
+                            );
+
+                            if (!matchingSource) {
+                              return (
+                                <span key={`citation-${partIndex}`}>
+                                  {part}
+                                </span>
+                              );
+                            }
+
+                            return (
+                              <button
+                                key={`citation-${partIndex}`}
+                                type="button"
+                                className="chat-inline-citation"
+                                onClick={() => {
+                                  setSourceError("");
+                                  setSelectedSource(matchingSource);
+                                }}
+                                title={`Open ${matchingSource.filename}`}
+                              >
+                                {part}
+                              </button>
+                            );
+                          })}
+                      </>
+                    ) : (
+                      message.content
+                    )}
                   </div>
+
+                  {/* Fallback references when the model omits inline citations. */}
+                  {message.role === "assistant" &&
+                    message.includeSources === true &&
+                    message.sources.length > 0 &&
+                    !/\[Source\s+\d+\]/i.test(message.content) && (
+                      <div className="chat-inline-reference-list">
+                        <span className="chat-inline-reference-label">
+                          References:
+                        </span>
+
+                        {message.sources.map((source, sourceIndex) => (
+                          <button
+                            key={
+                              source.source_id ||
+                              `inline-reference-${source.file_id}-${sourceIndex}`
+                            }
+                            type="button"
+                            className="chat-inline-citation"
+                            onClick={() => {
+                              setSourceError("");
+                              setSelectedSource(source);
+                            }}
+                            title={`Open ${source.filename}`}
+                          >
+                            [Source {source.source_number ?? sourceIndex + 1}]
+                          </button>
+                        ))}
+                      </div>
+                    )}
 
 
                   {/* Document source references */}
-                  {message.sources.length > 0 && (
+                  {message.includeSources === true && message.sources.length > 0 && (
 
                     <div className="chat-sources">
 

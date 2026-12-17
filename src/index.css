@@ -2856,3 +2856,67 @@ input:focus-visible {
     padding: 20px;
   }
 }
+
+/* Clickable citations inside LISCA AI responses */
+.chat-inline-citation {
+  display: inline;
+  padding: 1px 5px;
+  margin: 0 2px;
+  border: 1px solid var(--border-color);
+  border-radius: 5px;
+  background: rgba(59, 130, 246, 0.10);
+  color: #60a5fa;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.2s ease, color 0.2s ease;
+}
+
+.chat-inline-citation:hover {
+  background: rgba(59, 130, 246, 0.20);
+  color: #93c5fd;
+  text-decoration: underline;
+}
+
+.chat-inline-citation:focus-visible {
+  outline: 2px solid #60a5fa;
+  outline-offset: 2px;
+}
+
+/* Clickable citations in AI responses */
+.chat-inline-citation {
+  display: inline-block;
+  padding: 2px 7px;
+  margin: 2px;
+  border: 1px solid var(--border-color);
+  border-radius: 5px;
+  background: rgba(59, 130, 246, 0.12);
+  color: #60a5fa;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.2s ease;
+}
+
+.chat-inline-citation:hover {
+  background: rgba(59, 130, 246, 0.24);
+  text-decoration: underline;
+}
+
+.chat-inline-citation:focus-visible {
+  outline: 2px solid #60a5fa;
+  outline-offset: 2px;
+}
+
+.chat-inline-reference-list {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 12px;
+}
+
+.chat-inline-reference-label {
+  color: var(--text-secondary);
+  font-size: 0.85rem;
+}
