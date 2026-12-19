@@ -20,12 +20,18 @@ import {
 } from "lucide-react";
 
 import {
-  deleteProjectFile,
   getProjectFiles,
-  saveProjectFile,
+  deleteProjectFile,
+  getBackendProjectFiles,
+  uploadProjectFileToBackend,
+  downloadBackendProjectFile,
 } from "../../services/fileStorage";
 
-interface StoredProjectFile {
+import type {
+  BackendProjectFile,
+} from "../../services/fileStorage";
+
+interface ProjectFileItem {
   id: string;
   projectId: string;
   name: string;
@@ -34,7 +40,6 @@ interface StoredProjectFile {
   size: number;
   lastModified: number;
   uploadedAt: string;
-  blob: Blob;
 }
 
 // File extensions accepted by LISCA.
@@ -75,8 +80,12 @@ const ACCEPTED_FILE_TYPES = Array.from(
   SUPPORTED_EXTENSIONS
 ).join(",");
 
-// Keep individual uploads manageable in this local version.
 const MAX_FILE_SIZE = 50 * 1024 * 1024;
+
+const API_BASE_URL = "http://127.0.0.1:8000";
+
+// Prevent simultaneous migration attempts for the same project.
+const migrationLocks = new Map<string, Promise<void>>();
 
 interface ProjectFilesProps {
   projectId: string;
@@ -100,17 +109,31 @@ function getRelativePath(file: File): string {
   return folderFile.webkitRelativePath || file.name;
 }
 
-function getFileKey(
-  file: Pick<
-    StoredProjectFile,
-    "relativePath" | "size" | "lastModified"
-  >
-): string {
+function getFileKey(file: {
+  relativePath: string;
+  size: number;
+  lastModified: number;
+}): string {
   return [
     file.relativePath,
     file.size,
     file.lastModified,
   ].join("::");
+}
+
+function mapBackendFile(
+  file: BackendProjectFile
+): ProjectFileItem {
+  return {
+    id: file.id,
+    projectId: file.project_id,
+    name: file.name,
+    relativePath: file.relative_path,
+    mimeType: file.mime_type,
+    size: file.size_bytes,
+    lastModified: file.last_modified,
+    uploadedAt: file.uploaded_at,
+  };
 }
 
 function formatFileSize(size: number): string {
@@ -125,47 +148,166 @@ function formatFileSize(size: number): string {
   return `${(size / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+// Migrate old browser-stored files to backend storage.
+// Old browser copies are deleted only after backend verification.
+async function migrateLegacyFiles(
+  projectId: string
+): Promise<void> {
+  const legacyFiles = await getProjectFiles(projectId);
+
+  if (legacyFiles.length === 0) {
+    return;
+  }
+
+  let backendFiles = await getBackendProjectFiles(projectId);
+
+  const existingKeys = new Set(
+    backendFiles.map((file) =>
+      getFileKey({
+        relativePath: file.relative_path,
+        size: file.size_bytes,
+        lastModified: file.last_modified,
+      })
+    )
+  );
+
+  for (const oldFile of legacyFiles) {
+    const key = getFileKey({
+      relativePath: oldFile.relativePath,
+      size: oldFile.size,
+      lastModified: oldFile.lastModified,
+    });
+
+    if (!existingKeys.has(key)) {
+      const originalFile = new File(
+        [oldFile.blob],
+        oldFile.name,
+        {
+          type:
+            oldFile.mimeType ||
+            "application/octet-stream",
+          lastModified: oldFile.lastModified,
+        }
+      );
+
+      await uploadProjectFileToBackend(
+        projectId,
+        originalFile,
+        oldFile.relativePath
+      );
+
+      existingKeys.add(key);
+    }
+
+    // Verify that the original file now exists on the backend.
+    backendFiles = await getBackendProjectFiles(projectId);
+
+    const verified = backendFiles.some(
+      (file) =>
+        getFileKey({
+          relativePath: file.relative_path,
+          size: file.size_bytes,
+          lastModified: file.last_modified,
+        }) === key
+    );
+
+    if (verified) {
+      await deleteProjectFile(oldFile.id);
+    } else {
+      throw new Error(
+        `Could not verify migration of ${oldFile.name}.`
+      );
+    }
+  }
+}
+
 export default function ProjectFiles({
   projectId,
 }: ProjectFilesProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
 
-  const [files, setFiles] = useState<StoredProjectFile[]>([]);
+  const [files, setFiles] = useState<ProjectFileItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [isUploading, setIsUploading] = useState(false);
-  const [analyzingFileId, setAnalyzingFileId] = useState<string | null>(null);
+
+  const [analyzingFileId, setAnalyzingFileId] =
+    useState<string | null>(null);
+
+    const [deletingFileId, setDeletingFileId] =
+  useState<string | null>(null);
 
   const [statusMessage, setStatusMessage] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
 
-  // Enable folder selection in supported browsers such as Chrome.
   useEffect(() => {
-    folderInputRef.current?.setAttribute("webkitdirectory", "");
-    folderInputRef.current?.setAttribute("directory", "");
+    folderInputRef.current?.setAttribute(
+      "webkitdirectory",
+      ""
+    );
+
+    folderInputRef.current?.setAttribute(
+      "directory",
+      ""
+    );
   }, []);
 
-  // Retrieve only the files belonging to this project.
+  // Load files from persistent backend storage.
   const loadFiles = useCallback(async () => {
     setIsLoading(true);
+    setErrorMessage("");
 
     try {
-      const savedFiles = await getProjectFiles(projectId);
+      // Avoid running the same migration simultaneously.
+      let migration = migrationLocks.get(projectId);
 
-      savedFiles.sort(
-        (a, b) =>
-          new Date(b.uploadedAt).getTime() -
-          new Date(a.uploadedAt).getTime()
-      );
+      if (!migration) {
+        migration = migrateLegacyFiles(projectId);
 
-      setFiles(savedFiles);
-      setErrorMessage("");
+        migrationLocks.set(projectId, migration);
+      }
+
+      try {
+        await migration;
+      } finally {
+        if (migrationLocks.get(projectId) === migration) {
+          migrationLocks.delete(projectId);
+        }
+      }
+
+      const backendFiles =
+        await getBackendProjectFiles(projectId);
+
+      const mappedFiles = backendFiles
+        .map(mapBackendFile)
+        .sort(
+          (a, b) =>
+            new Date(b.uploadedAt).getTime() -
+            new Date(a.uploadedAt).getTime()
+        );
+
+      setFiles(mappedFiles);
     } catch (error) {
-      console.error("Unable to load project files:", error);
+      console.error(
+        "Unable to load or migrate project files:",
+        error
+      );
 
       setErrorMessage(
-        "Could not access project file storage. Please check your browser storage settings."
+        error instanceof Error
+          ? error.message
+          : "Could not access project file storage."
       );
+
+      // Still display files that are already on the backend.
+      try {
+        const backendFiles =
+          await getBackendProjectFiles(projectId);
+
+        setFiles(backendFiles.map(mapBackendFile));
+      } catch {
+        setFiles([]);
+      }
     } finally {
       setIsLoading(false);
     }
@@ -175,7 +317,7 @@ export default function ProjectFiles({
     void loadFiles();
   }, [loadFiles]);
 
-  // Upload selected files into IndexedDB.
+  // Upload selected files directly to FastAPI.
   async function uploadSelectedFiles(
     selectedFiles: File[]
   ) {
@@ -193,11 +335,20 @@ export default function ProjectFiles({
     let duplicates = 0;
     let failed = 0;
 
-    const existingKeys = new Set(
-      files.map((file) => getFileKey(file))
-    );
-
     try {
+      const backendFiles =
+        await getBackendProjectFiles(projectId);
+
+      const existingKeys = new Set(
+        backendFiles.map((file) =>
+          getFileKey({
+            relativePath: file.relative_path,
+            size: file.size_bytes,
+            lastModified: file.last_modified,
+          })
+        )
+      );
+
       for (const file of selectedFiles) {
         const extension = getFileExtension(file.name);
 
@@ -208,6 +359,11 @@ export default function ProjectFiles({
 
         if (file.size > MAX_FILE_SIZE) {
           tooLarge++;
+          continue;
+        }
+
+        if (file.size === 0) {
+          failed++;
           continue;
         }
 
@@ -224,27 +380,18 @@ export default function ProjectFiles({
           continue;
         }
 
-        const record: StoredProjectFile = {
-          id: crypto.randomUUID(),
-          projectId,
-          name: file.name,
-          relativePath,
-          mimeType:
-            file.type || "application/octet-stream",
-          size: file.size,
-          lastModified: file.lastModified,
-          uploadedAt: new Date().toISOString(),
-          blob: file,
-        };
-
         try {
-          await saveProjectFile(record);
+          await uploadProjectFileToBackend(
+            projectId,
+            file,
+            relativePath
+          );
 
           existingKeys.add(key);
           uploaded++;
         } catch (error) {
           console.error(
-            `Could not save ${file.name}:`,
+            `Could not upload ${file.name}:`,
             error
           );
 
@@ -274,15 +421,22 @@ export default function ProjectFiles({
 
       if (failed > 0) {
         setErrorMessage(
-          "Some files could not be saved. Check available browser storage and try again."
+          "Some files could not be uploaded. Check the backend terminal for details."
         );
       }
+    } catch (error) {
+      console.error("Upload operation failed:", error);
+
+      setErrorMessage(
+        error instanceof Error
+          ? error.message
+          : "Could not upload the selected files."
+      );
     } finally {
       setIsUploading(false);
     }
   }
 
-  // Handle file and folder selection.
   function handleInputChange(
     event: ChangeEvent<HTMLInputElement>
   ) {
@@ -295,159 +449,207 @@ export default function ProjectFiles({
     void uploadSelectedFiles(selectedFiles);
   }
 
+  // Extract and index a file using its backend-generated ID.
+  async function handleAnalyze(file: ProjectFileItem) {
+    setAnalyzingFileId(file.id);
+    setStatusMessage("");
+    setErrorMessage("");
 
-  // Send an uploaded document to LISCA's Python backend.
- 
-async function handleAnalyze(file: StoredProjectFile) {
-  setAnalyzingFileId(file.id);
+    let extractionCompleted = false;
+
+    try {
+      // Retrieve the original file from backend storage.
+      const originalBlob =
+        await downloadBackendProjectFile(
+          projectId,
+          file.id
+        );
+
+      const originalFile = new File(
+        [originalBlob],
+        file.name,
+        {
+          type:
+            file.mimeType ||
+            "application/octet-stream",
+          lastModified: file.lastModified,
+        }
+      );
+
+      // Prepare the extraction request.
+      const formData = new FormData();
+
+      formData.append("file_id", file.id);
+      formData.append("file", originalFile);
+
+      const extractionResponse = await fetch(
+        `${API_BASE_URL}/api/projects/${encodeURIComponent(projectId)}/documents/extract`,
+        {
+          method: "POST",
+          body: formData,
+        }
+      );
+
+      const extractionResult =
+        await extractionResponse
+          .json()
+          .catch(() => ({}));
+
+      if (!extractionResponse.ok) {
+        throw new Error(
+          extractionResult.detail ||
+            "Document extraction failed."
+        );
+      }
+
+      extractionCompleted = true;
+
+      setStatusMessage(
+        `${file.name}: document extracted successfully. Creating semantic index...`
+      );
+
+      // Generate semantic embeddings.
+      const indexingResponse = await fetch(
+        `${API_BASE_URL}/api/projects/${encodeURIComponent(projectId)}/documents/${encodeURIComponent(file.id)}/index`,
+        {
+          method: "POST",
+        }
+      );
+
+      const indexingResult =
+        await indexingResponse
+          .json()
+          .catch(() => ({}));
+
+      if (!indexingResponse.ok) {
+        throw new Error(
+          indexingResult.detail ||
+            "Semantic indexing failed."
+        );
+      }
+
+      const characters =
+        extractionResult.document?.character_count ?? 0;
+
+      const sections =
+        extractionResult.document?.section_count ?? 0;
+
+      const chunks =
+        indexingResult.chunks_indexed ?? 0;
+
+      setStatusMessage(
+        `${file.name}: successfully extracted and indexed. ` +
+          `${characters.toLocaleString()} characters, ` +
+          `${sections} sections and ${chunks} searchable chunks.`
+      );
+    } catch (error) {
+      console.error(
+        "Document processing failed:",
+        error
+      );
+
+      const message =
+        error instanceof Error
+          ? error.message
+          : "Unable to process this document.";
+
+      setErrorMessage(
+        extractionCompleted
+          ? `Document extracted and saved, but indexing failed: ${message}. You can retry Analyse.`
+          : message
+      );
+    } finally {
+      setAnalyzingFileId(null);
+    }
+  }
+
+  // Download an original file from the backend.
+  async function handleDownload(file: ProjectFileItem) {
+    setErrorMessage("");
+
+    try {
+      const blob = await downloadBackendProjectFile(
+        projectId,
+        file.id
+      );
+
+      const downloadUrl = URL.createObjectURL(blob);
+
+      const link = document.createElement("a");
+
+      link.href = downloadUrl;
+      link.download = file.name;
+
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+
+      window.setTimeout(() => {
+        URL.revokeObjectURL(downloadUrl);
+      }, 1000);
+    } catch (error) {
+      console.error("Download failed:", error);
+
+      setErrorMessage(
+        error instanceof Error
+          ? error.message
+          : "The file could not be downloaded."
+      );
+    }
+  }
+
+  // Deletion will be enabled after the backend cleanup endpoint is added.
+  
+async function handleDelete(file: ProjectFileItem) {
+  const confirmed = window.confirm(
+    `Are you sure you want to delete "${file.name}"?\n\nThis will permanently remove the original file, extracted document and semantic knowledge associated with it.`
+  );
+
+  if (!confirmed) {
+    return;
+  }
+
+  setDeletingFileId(file.id);
   setStatusMessage("");
   setErrorMessage("");
 
-  let extractionCompleted = false;
-
   try {
-    // STEP 1: Prepare the original uploaded document.
-    const formData = new FormData();
-
-    formData.append("file_id", file.id);
-
-    const originalFile = new File(
-      [file.blob],
-      file.name,
+    const response = await fetch(
+      `${API_BASE_URL}/api/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(file.id)}`,
       {
-        type: file.mimeType || "application/octet-stream",
-        lastModified: file.lastModified,
+        method: "DELETE",
       }
     );
 
-    formData.append("file", originalFile);
-
-    // STEP 2: Extract document contents.
-    const extractionResponse = await fetch(
-      `http://127.0.0.1:8000/api/projects/${encodeURIComponent(projectId)}/documents/extract`,
-      {
-        method: "POST",
-        body: formData,
-      }
-    );
-
-    const extractionResult = await extractionResponse
+    const result = await response
       .json()
       .catch(() => ({}));
 
-    if (!extractionResponse.ok) {
+    if (!response.ok) {
       throw new Error(
-        extractionResult.detail ||
-        "Document extraction failed."
+        result.detail || "File deletion failed."
       );
     }
 
-    extractionCompleted = true;
-
-    // STEP 3: Notify the user that indexing is starting.
     setStatusMessage(
-      `${file.name}: document extracted successfully. Creating semantic index...`
+      `${file.name} and its associated document data were deleted successfully.`
     );
 
-    // STEP 4: Generate and save semantic embeddings.
-    const indexingResponse = await fetch(
-      `http://127.0.0.1:8000/api/projects/${encodeURIComponent(projectId)}/documents/${encodeURIComponent(file.id)}/index`,
-      {
-        method: "POST",
-      }
-    );
-
-    const indexingResult = await indexingResponse
-      .json()
-      .catch(() => ({}));
-
-    if (!indexingResponse.ok) {
-      throw new Error(
-        indexingResult.detail ||
-        "Semantic indexing failed."
-      );
-    }
-
-    // STEP 5: Display the completed result.
-    const characters =
-      extractionResult.document?.character_count ?? 0;
-
-    const sections =
-      extractionResult.document?.section_count ?? 0;
-
-    const chunks =
-      indexingResult.chunks_indexed ?? 0;
-
-    setStatusMessage(
-      `${file.name}: successfully extracted and indexed. ` +
-      `${characters.toLocaleString()} characters, ` +
-      `${sections} sections and ${chunks} searchable chunks.`
-    );
+    await loadFiles();
 
   } catch (error) {
-    console.error("Document processing failed:", error);
-
-    const message =
-      error instanceof Error
-        ? error.message
-        : "Unable to process this document.";
+    console.error("File deletion failed:", error);
 
     setErrorMessage(
-      extractionCompleted
-        ? `Document extracted and saved, but indexing failed: ${message}. You can retry Analyse.`
-        : message
+      error instanceof Error
+        ? error.message
+        : "LISCA could not delete this file."
     );
 
   } finally {
-    setAnalyzingFileId(null);
+    setDeletingFileId(null);
   }
 }
-
-
-  // Download an uploaded file.
-  function handleDownload(file: StoredProjectFile) {
-    const downloadUrl = URL.createObjectURL(file.blob);
-
-    const link = document.createElement("a");
-
-    link.href = downloadUrl;
-    link.download = file.name;
-
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-
-    window.setTimeout(() => {
-      URL.revokeObjectURL(downloadUrl);
-    }, 1000);
-  }
-
-  // Remove an uploaded file.
-  async function handleDelete(file: StoredProjectFile) {
-    const confirmed = window.confirm(
-      `Are you sure you want to remove "${file.name}" from this project?`
-    );
-
-    if (!confirmed) {
-      return;
-    }
-
-    setErrorMessage("");
-    setStatusMessage("");
-
-    try {
-      await deleteProjectFile(file.id);
-      await loadFiles();
-
-      setStatusMessage(`${file.name} was removed.`);
-    } catch (error) {
-      console.error("Unable to delete file:", error);
-
-      setErrorMessage(
-        "The file could not be removed. Please try again."
-      );
-    }
-  }
 
   return (
     <section className="project-files-panel">
@@ -495,7 +697,9 @@ async function handleAnalyze(file: StoredProjectFile) {
           <button
             type="button"
             className="secondary-button"
-            onClick={() => folderInputRef.current?.click()}
+            onClick={() =>
+              folderInputRef.current?.click()
+            }
             disabled={isUploading}
           >
             <FolderUp size={16} />
@@ -505,7 +709,9 @@ async function handleAnalyze(file: StoredProjectFile) {
           <button
             type="button"
             className="primary-button"
-            onClick={() => fileInputRef.current?.click()}
+            onClick={() =>
+              fileInputRef.current?.click()
+            }
             disabled={isUploading}
           >
             {isUploading ? (
@@ -521,7 +727,6 @@ async function handleAnalyze(file: StoredProjectFile) {
           </button>
 
         </div>
-
       </div>
 
       {/* Upload information */}
@@ -537,13 +742,19 @@ async function handleAnalyze(file: StoredProjectFile) {
 
       {/* Status messages */}
       {statusMessage && (
-        <p className="file-status-message" role="status">
+        <p
+          className="file-status-message"
+          role="status"
+        >
           {statusMessage}
         </p>
       )}
 
       {errorMessage && (
-        <p className="file-error-message" role="alert">
+        <p
+          className="file-error-message"
+          role="alert"
+        >
           {errorMessage}
         </p>
       )}
@@ -598,17 +809,24 @@ async function handleAnalyze(file: StoredProjectFile) {
 
               <div className="project-file-actions">
 
-                {/* Analyse button */}
                 <button
                   type="button"
                   className="file-analyze-button"
-                  disabled={analyzingFileId !== null}
-                  onClick={() => void handleAnalyze(file)}
+                  disabled={
+                    analyzingFileId !== null ||
+                    isUploading
+                  }
+                  onClick={() =>
+                    void handleAnalyze(file)
+                  }
                   title="Analyse this document"
                 >
                   {analyzingFileId === file.id ? (
                     <>
-                      <LoaderCircle size={15} className="upload-spinner" />
+                      <LoaderCircle
+                        size={15}
+                        className="upload-spinner"
+                      />
                       Analysing...
                     </>
                   ) : (
@@ -617,27 +835,47 @@ async function handleAnalyze(file: StoredProjectFile) {
                       Analyse
                     </>
                   )}
-                </button> 
+                </button>
 
                 <button
                   type="button"
                   className="file-action-button"
                   title="Download file"
                   aria-label={`Download ${file.name}`}
-                  onClick={() => handleDownload(file)}
+                  onClick={() =>
+                    void handleDownload(file)
+                  }
                 >
                   <Download size={17} />
                 </button>
 
-                <button
-                  type="button"
-                  className="file-action-button delete"
-                  title="Remove file"
-                  aria-label={`Remove ${file.name}`}
-                  onClick={() => void handleDelete(file)}
-                >
-                  <Trash2 size={17} />
-                </button>
+                
+<button
+  type="button"
+  className="file-action-button delete"
+  title={
+    deletingFileId === file.id
+      ? "Deleting file..."
+      : "Delete file"
+  }
+  aria-label={`Delete ${file.name}`}
+  disabled={
+    deletingFileId !== null ||
+    analyzingFileId !== null ||
+    isUploading
+  }
+  onClick={() => void handleDelete(file)}
+>
+  {deletingFileId === file.id ? (
+    <LoaderCircle
+      size={17}
+      className="upload-spinner"
+    />
+  ) : (
+    <Trash2 size={17} />
+  )}
+</button>
+
 
               </div>
 
@@ -666,7 +904,9 @@ async function handleAnalyze(file: StoredProjectFile) {
           <button
             type="button"
             className="secondary-button"
-            onClick={() => fileInputRef.current?.click()}
+            onClick={() =>
+              fileInputRef.current?.click()
+            }
             disabled={isUploading}
           >
             <Upload size={16} />
@@ -679,9 +919,8 @@ async function handleAnalyze(file: StoredProjectFile) {
 
       {/* Storage explanation */}
       <p className="project-storage-note">
-        Files are currently stored locally in this browser.
-        AI document analysis and cloud synchronisation
-        will be added through the LISCA backend.
+        Files are stored persistently on the LISCA backend
+        and shared across browsers connected to this backend.
       </p>
 
     </section>

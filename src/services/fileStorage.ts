@@ -5,7 +5,21 @@ const DATABASE_NAME = "lisca-file-storage";
 const DATABASE_VERSION = 1;
 const STORE_NAME = "projectFiles";
 
+const API_BASE_URL = "http://127.0.0.1:8000";
+
 let databasePromise: Promise<IDBDatabase> | null = null;
+
+// Metadata returned by the FastAPI backend.
+export interface BackendProjectFile {
+  id: string;
+  project_id: string;
+  name: string;
+  relative_path: string;
+  mime_type: string;
+  size_bytes: number;
+  last_modified: number;
+  uploaded_at: string;
+}
 
 function openDatabase(): Promise<IDBDatabase> {
   if (databasePromise) {
@@ -15,7 +29,11 @@ function openDatabase(): Promise<IDBDatabase> {
   databasePromise = new Promise((resolve, reject) => {
     if (!("indexedDB" in window)) {
       databasePromise = null;
-      reject(new Error("IndexedDB is not available in this browser."));
+
+      reject(
+        new Error("IndexedDB is not available in this browser.")
+      );
+
       return;
     }
 
@@ -25,10 +43,10 @@ function openDatabase(): Promise<IDBDatabase> {
     );
 
     request.onupgradeneeded = () => {
-      const database = request.result;
+      const db = request.result;
 
-      if (!database.objectStoreNames.contains(STORE_NAME)) {
-        const store = database.createObjectStore(STORE_NAME, {
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        const store = db.createObjectStore(STORE_NAME, {
           keyPath: "id",
         });
 
@@ -65,13 +83,15 @@ function openDatabase(): Promise<IDBDatabase> {
   return databasePromise;
 }
 
+// Save a file in the old browser storage.
+// Retained temporarily for migration compatibility.
 export async function saveProjectFile(
   file: StoredProjectFile
 ): Promise<void> {
-  const database = await openDatabase();
+  const db = await openDatabase();
 
   return new Promise((resolve, reject) => {
-    const transaction = database.transaction(
+    const transaction = db.transaction(
       STORE_NAME,
       "readwrite"
     );
@@ -96,13 +116,15 @@ export async function saveProjectFile(
   });
 }
 
+// Retrieve old browser-stored files.
+// These are needed for migration.
 export async function getProjectFiles(
   projectId: string
 ): Promise<StoredProjectFile[]> {
-  const database = await openDatabase();
+  const db = await openDatabase();
 
   return new Promise((resolve, reject) => {
-    const transaction = database.transaction(
+    const transaction = db.transaction(
       STORE_NAME,
       "readonly"
     );
@@ -125,13 +147,15 @@ export async function getProjectFiles(
   });
 }
 
+// Delete an old browser-stored file.
+// Do not use until its backend copy is verified.
 export async function deleteProjectFile(
   fileId: string
 ): Promise<void> {
-  const database = await openDatabase();
+  const db = await openDatabase();
 
   return new Promise((resolve, reject) => {
-    const transaction = database.transaction(
+    const transaction = db.transaction(
       STORE_NAME,
       "readwrite"
     );
@@ -154,4 +178,77 @@ export async function deleteProjectFile(
       );
     };
   });
+}
+
+// Retrieve files stored on the FastAPI backend.
+export async function getBackendProjectFiles(
+  projectId: string
+): Promise<BackendProjectFile[]> {
+  const response = await fetch(
+    `${API_BASE_URL}/api/projects/${encodeURIComponent(projectId)}/files`
+  );
+
+  const result = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    throw new Error(
+      result.detail || "Could not retrieve project files from the backend."
+    );
+  }
+
+  return result.files as BackendProjectFile[];
+}
+
+// Upload an original file to persistent backend storage.
+export async function uploadProjectFileToBackend(
+  projectId: string,
+  file: File,
+  relativePath: string
+): Promise<BackendProjectFile> {
+  const formData = new FormData();
+
+  formData.append("file", file);
+  formData.append("relative_path", relativePath);
+  formData.append(
+    "last_modified",
+    String(file.lastModified)
+  );
+
+  const response = await fetch(
+    `${API_BASE_URL}/api/projects/${encodeURIComponent(projectId)}/files`,
+    {
+      method: "POST",
+      body: formData,
+    }
+  );
+
+  const result = await response.json().catch(() => ({}));
+
+  if (!response.ok) {
+    throw new Error(
+      result.detail || `Could not upload ${file.name}.`
+    );
+  }
+
+  return result.file as BackendProjectFile;
+}
+
+// Download the original file from backend storage.
+export async function downloadBackendProjectFile(
+  projectId: string,
+  fileId: string
+): Promise<Blob> {
+  const response = await fetch(
+    `${API_BASE_URL}/api/projects/${encodeURIComponent(projectId)}/files/${encodeURIComponent(fileId)}/download`
+  );
+
+  if (!response.ok) {
+    const result = await response.json().catch(() => ({}));
+
+    throw new Error(
+      result.detail || "Could not download the original file."
+    );
+  }
+
+  return response.blob();
 }

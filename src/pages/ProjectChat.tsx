@@ -31,7 +31,9 @@ import {
   X,
 } from "lucide-react";
 
-import { getProjectFiles } from "../services/fileStorage";
+import {
+  downloadBackendProjectFile,
+} from "../services/fileStorage";
 
 
 interface Project {
@@ -67,43 +69,12 @@ interface ChatMessage {
 }
 
 
-const PROJECTS_STORAGE_KEY = "lisca-projects";
-
 
 function getChatStorageKey(projectId: string) {
   return `lisca-chat-${projectId}`;
 }
 
 
-function loadProjects(): Project[] {
-  try {
-    const saved = localStorage.getItem(
-      PROJECTS_STORAGE_KEY
-    );
-
-    if (!saved) {
-      return [];
-    }
-
-    const parsed: unknown = JSON.parse(saved);
-
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-
-    return parsed.filter(
-      (item): item is Project =>
-        typeof item.id === "string" &&
-        typeof item.name === "string" &&
-        typeof item.description === "string" &&
-        typeof item.category === "string" &&
-        typeof item.createdAt === "string"
-    );
-
-  } catch {
-    return [];
-  }
-}
 
 
 function loadChatHistory(projectId: string): ChatMessage[] {
@@ -144,11 +115,58 @@ export default function ProjectChat() {
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
-  const [projects] = useState<Project[]>(loadProjects);
+  const [projects, setProjects] = useState<Project[]>([]);
+const [isLoadingProjects, setIsLoadingProjects] = useState(true);
+
+// Load projects from the backend database.
+useEffect(() => {
+  const controller = new AbortController();
+
+  async function fetchProjects() {
+    try {
+      const response = await fetch(
+        "http://127.0.0.1:8000/api/projects",
+        {
+          signal: controller.signal,
+        }
+      );
+
+      if (!response.ok) {
+        throw new Error("Unable to load projects.");
+      }
+
+      const data: Project[] = await response.json();
+
+      setProjects(data);
+
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.name !== "AbortError"
+      ) {
+        console.error("Project loading error:", error);
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setIsLoadingProjects(false);
+      }
+    }
+  }
+
+  fetchProjects();
+
+  return () => controller.abort();
+}, []);
 
   const [messages, setMessages] = useState<ChatMessage[]>(
     () => projectId ? loadChatHistory(projectId) : []
   );
+
+  const [isLoadingHistory, setIsLoadingHistory] = useState(true);
+
+const [historyLoadedFor, setHistoryLoadedFor] = useState<string | null>(
+  null
+);
 
   const [question, setQuestion] = useState("");
 
@@ -174,36 +192,113 @@ export default function ProjectChat() {
   );
 
 
-  // Load the correct conversation when switching projects.
-  useEffect(() => {
-    if (!projectId) {
-      setMessages([]);
-      return;
-    }
+ // Load persistent chat history from the backend.
+// If no backend history exists, migrate the old localStorage conversation.
+useEffect(() => {
+  if (!projectId) {
+    setMessages([]);
+    setHistoryLoadedFor(null);
+    setIsLoadingHistory(false);
+    return;
+  }
 
-    setMessages(loadChatHistory(projectId));
+  const controller = new AbortController();
 
+  async function loadConversation() {
+    setIsLoadingHistory(true);
+    setHistoryLoadedFor(null);
+    setMessages([]);
     setQuestion("");
-
     setError("");
-
     setSelectedSource(null);
-
     setSourceError("");
 
-  }, [projectId]);
-
-
-  // Save each project's conversation separately.
-  useEffect(() => {
-    if (projectId) {
-      localStorage.setItem(
-        getChatStorageKey(projectId),
-        JSON.stringify(messages)
+    try {
+      const response = await fetch(
+        `http://127.0.0.1:8000/api/projects/${encodeURIComponent(projectId!)}/chat/history`,
+        {
+          signal: controller.signal,
+        }
       );
-    }
-  }, [messages, projectId]);
 
+      if (!response.ok) {
+        throw new Error("Unable to retrieve saved conversation.");
+      }
+
+      const result = await response.json();
+
+      let savedMessages: ChatMessage[] = Array.isArray(result.messages)
+        ? result.messages
+        : [];
+
+      // Migrate existing browser history if the backend is empty.
+      if (savedMessages.length === 0) {
+        const legacyMessages = loadChatHistory(projectId!);
+
+        if (legacyMessages.length > 0) {
+          const migrationResponse = await fetch(
+            `http://127.0.0.1:8000/api/projects/${encodeURIComponent(projectId!)}/chat/history`,
+            {
+              method: "PUT",
+              headers: {
+                "Content-Type": "application/json",
+              },
+              signal: controller.signal,
+              body: JSON.stringify({
+                messages: legacyMessages.map((message) => ({
+                  id: message.id,
+                  role: message.role,
+                  content: message.content,
+                  sources: message.sources,
+                  includeSources: message.includeSources ?? false,
+                  createdAt: message.createdAt,
+                })),
+              }),
+            }
+          );
+
+          if (!migrationResponse.ok) {
+            throw new Error("Unable to migrate your previous conversation.");
+          }
+
+          savedMessages = legacyMessages;
+        }
+      }
+
+      if (controller.signal.aborted) return;
+
+      setMessages(savedMessages);
+      setHistoryLoadedFor(projectId!);
+
+      // Keep a local backup of the successfully retrieved history.
+      localStorage.setItem(
+        getChatStorageKey(projectId!),
+        JSON.stringify(savedMessages)
+      );
+
+    } catch (loadError) {
+      if (
+        loadError instanceof Error &&
+        loadError.name !== "AbortError"
+      ) {
+        console.error("Chat history loading error:", loadError);
+        setError(
+          loadError instanceof Error
+            ? loadError.message
+            : "Unable to load your conversation."
+        );
+      }
+    } finally {
+      if (!controller.signal.aborted) {
+        setIsLoadingHistory(false);
+      }
+    }
+  }
+
+  loadConversation();
+
+  return () => controller.abort();
+}, [projectId]);
 
   // Keep the latest message visible.
   useEffect(() => {
@@ -222,7 +317,12 @@ export default function ProjectChat() {
 
     const trimmedQuestion = question.trim();
 
-    if (!trimmedQuestion || !projectId || isSending) {
+    if (
+      !trimmedQuestion ||
+      !projectId ||
+      isSending ||
+      historyLoadedFor !== projectId
+    ) {
       return;
     }
 
@@ -234,7 +334,6 @@ export default function ProjectChat() {
       createdAt: new Date().toISOString(),
     };
 
-
     // Send the previous conversation to the backend.
     // Only the latest eight messages are included.
     const conversationHistory = messages
@@ -244,18 +343,10 @@ export default function ProjectChat() {
         content: message.content,
       }));
 
-
-    setMessages((previous) => [
-      ...previous,
-      userMessage,
-    ]);
-
+    setMessages((previous) => [...previous, userMessage]);
     setQuestion("");
-
     setError("");
-
     setIsSending(true);
-
 
     try {
       const response = await fetch(
@@ -301,11 +392,42 @@ export default function ProjectChat() {
         createdAt: new Date().toISOString(),
       };
 
+      const updatedMessages = [...messages, userMessage, assistantMessage];
 
-      setMessages((previous) => [
-        ...previous,
-        assistantMessage,
-      ]);
+      setMessages(updatedMessages);
+
+      // Save the completed exchange to SQLite.
+      const historyResponse = await fetch(
+        `http://127.0.0.1:8000/api/projects/${encodeURIComponent(projectId)}/chat/history`,
+        {
+          method: "PUT",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            messages: updatedMessages.map((message) => ({
+              id: message.id,
+              role: message.role,
+              content: message.content,
+              sources: message.sources,
+              includeSources: message.includeSources ?? false,
+              createdAt: message.createdAt,
+            })),
+          }),
+        }
+      );
+
+      if (!historyResponse.ok) {
+        setError(
+          "Your answer was generated, but LISCA couldn't save the conversation. Please check your backend connection."
+        );
+      }
+
+      // Always keep a browser backup.
+      localStorage.setItem(
+        getChatStorageKey(projectId),
+        JSON.stringify(updatedMessages)
+      );
 
     } catch (requestError) {
       console.error(
@@ -335,7 +457,11 @@ export default function ProjectChat() {
 
 
   // Clear this project's conversation only.
-  function clearConversation() {
+  async function clearConversation() {
+    if (!projectId || isSending || messages.length === 0) {
+      return;
+    }
+
     const confirmed = window.confirm(
       "Are you sure you want to clear this project's conversation?"
     );
@@ -344,86 +470,125 @@ export default function ProjectChat() {
       return;
     }
 
-    setMessages([]);
-
     setError("");
 
-    setSelectedSource(null);
+    try {
+      const response = await fetch(
+        `http://127.0.0.1:8000/api/projects/${encodeURIComponent(projectId)}/chat/history`,
+        {
+          method: "DELETE",
+        }
+      );
 
-    setSourceError("");
+      if (!response.ok) {
+        throw new Error("Unable to clear the saved conversation.");
+      }
+
+      setMessages([]);
+
+      localStorage.removeItem(
+        getChatStorageKey(projectId)
+      );
+
+      setSelectedSource(null);
+      setSourceError("");
+
+    } catch (clearError) {
+      console.error("Conversation clearing error:", clearError);
+
+      setError(
+        clearError instanceof Error
+          ? clearError.message
+          : "Unable to clear conversation."
+      );
+    }
   }
 
 
   // Download the original file from browser IndexedDB storage.
-  async function handleDownloadSource(
-    source: ChatSource
-  ) {
-    if (!projectId) {
-      return;
-    }
-
-    setSourceError("");
-
-    setDownloadingSource(source.file_id);
-
-    try {
-      const projectFiles = await getProjectFiles(
-        projectId
-      );
-
-      const originalFile = projectFiles.find(
-        (file) => file.id === source.file_id
-      );
-
-      if (!originalFile) {
-        throw new Error(
-          "The original file is not available in browser storage. " +
-          "It may have been removed or uploaded from another browser."
-        );
-      }
-
-
-      const downloadUrl = URL.createObjectURL(
-        originalFile.blob
-      );
-
-      const downloadLink = document.createElement("a");
-
-      downloadLink.href = downloadUrl;
-
-      downloadLink.download = originalFile.name;
-
-      document.body.appendChild(downloadLink);
-
-      downloadLink.click();
-
-      downloadLink.remove();
-
-
-      // Give the browser time to process the download.
-      window.setTimeout(() => {
-        URL.revokeObjectURL(downloadUrl);
-      }, 1000);
-
-    } catch (downloadError) {
-      console.error(
-        "Source download error:",
-        downloadError
-      );
-
-      setSourceError(
-        downloadError instanceof Error
-          ? downloadError.message
-          : "Unable to download the original document."
-      );
-
-    } finally {
-      setDownloadingSource(null);
-    }
+  // Download the original file from backend storage.
+async function handleDownloadSource(
+  source: ChatSource
+) {
+  if (!projectId) {
+    return;
   }
+
+  setSourceError("");
+  setDownloadingSource(source.file_id);
+
+  try {
+    const fileBlob = await downloadBackendProjectFile(
+      projectId,
+      source.file_id
+    );
+
+    const downloadUrl = URL.createObjectURL(fileBlob);
+
+    const downloadLink = document.createElement("a");
+
+    downloadLink.href = downloadUrl;
+    downloadLink.download = source.filename;
+
+    document.body.appendChild(downloadLink);
+
+    downloadLink.click();
+
+    downloadLink.remove();
+
+    window.setTimeout(() => {
+      URL.revokeObjectURL(downloadUrl);
+    }, 1000);
+
+  } catch (downloadError) {
+    console.error(
+      "Source download error:",
+      downloadError
+    );
+
+    setSourceError(
+      downloadError instanceof Error
+        ? downloadError.message
+        : "Unable to download the original document."
+    );
+
+  } finally {
+    setDownloadingSource(null);
+  }
+}
 
 
   // Handle an unavailable or incorrect project.
+  if (isLoadingProjects) {
+    return (
+      <div className="placeholder-page" aria-live="polite">
+        <div className="placeholder-icon">
+          <LoaderCircle size={28} className="upload-spinner" />
+        </div>
+        <p>Loading projects...</p>
+      </div>
+    );
+  }
+
+  if (isLoadingHistory) {
+    return (
+      <div className="placeholder-page" aria-live="polite">
+        <div className="placeholder-icon">
+          <LoaderCircle
+            size={28}
+            className="upload-spinner"
+          />
+        </div>
+
+        <h2>Loading conversation...</h2>
+
+        <p>
+          LISCA is retrieving your saved project conversation.
+        </p>
+      </div>
+    );
+  }
+
   if (!currentProject) {
     return (
       <div className="placeholder-page">
@@ -514,7 +679,7 @@ export default function ProjectChat() {
           <button
             type="button"
             className="chat-clear-button"
-            onClick={clearConversation}
+            onClick={() => void clearConversation()}
             disabled={messages.length === 0 || isSending}
             title="Clear conversation"
           >
@@ -884,7 +1049,9 @@ export default function ProjectChat() {
 
         <form
           className="chat-composer"
-          onSubmit={handleSubmit}
+          onSubmit={(event) => {
+            void handleSubmit(event);
+          }}
         >
 
           <textarea
